@@ -2,10 +2,7 @@ venv
 __pycache__
 dataset/old*
 train_tdeed.py
-data/soccernetball/england_efl
-data/soccernetball/LEN*
-data/soccernetball-big/england_efl
-data/soccernetball-big/LEN*
+data
 *.log
 save/
 logs/
@@ -13,3 +10,8 @@ wandb/
 wandb_logs/
 T-Deed-Results/
 .vscode/
+*.ckpt
+*.pt
+*.pth
+*.npy
+*.npz
