@@ -62,6 +62,7 @@ class FUTR(nn.Module):
         self.use_yolo = getattr(args, 'use_yolo', True)
         self.use_offline_dino = self.use_dino and getattr(args, 'use_offline_dino', False)
         online_use_dino = self.use_dino and not self.use_offline_dino
+        self._cfg_use_offline_dino = self.use_offline_dino
 
         if self.use_spatial_fusion:
             if online_use_dino or self.use_yolo:
@@ -72,7 +73,8 @@ class FUTR(nn.Module):
                     yolo_pool=getattr(args, 'yolo_pool', 'max'),
                     input_is_imagenet_norm=False,
                     chunk_size=getattr(args, 'fusion_chunk_size', 16),
-                    use_amp=torch.cuda.is_available() and ("cuda" in str(device)),
+                    use_amp=getattr(args, 'fusion_use_amp', False),
+                    # use_amp=torch.cuda.is_available() and ("cuda" in str(device)),
                     use_dino=online_use_dino,   # False in modalità offline -> DINOv2 non entra in VRAM
                     use_yolo=self.use_yolo,
                 )
@@ -179,6 +181,39 @@ class FUTR(nn.Module):
         for i in range(x.shape[0]):
             x[i] = self.standarization(x[i])
         return x
+    
+    def set_online_dino(self, enabled: bool):
+        """Attiva/disattiva temporaneamente DINOv2 online (es. durante val/test)."""
+        if not (self.use_spatial_fusion and self.use_dino):
+            return
+        if enabled:
+            target_device = next(self.parameters()).device
+            if self.mm_extractor is None:
+                self.mm_extractor = FrozenMultiModalExtractor(
+                    yolo_weights=getattr(self.args, 'yolo_weights', 'yolo26m.pt'),
+                    dino_name=getattr(self.args, 'dino_name', 'dinov2_vitb14_reg'),
+                    target_hw=(14, 25),
+                    yolo_pool=getattr(self.args, 'yolo_pool', 'max'),
+                    input_is_imagenet_norm=False,
+                    chunk_size=getattr(self.args, 'fusion_chunk_size', 16),
+                    use_amp=getattr(self.args, 'fusion_use_amp', False),
+                    use_dino=True,
+                    use_yolo=False,
+                ).to(target_device)
+            else:
+                self.mm_extractor.load_dino(device=target_device)
+            self.mm_extractor.eval()
+            self.use_offline_dino = False
+        else:
+            self.use_offline_dino = self._cfg_use_offline_dino
+            if self.use_offline_dino:
+                if self.mm_extractor is not None:
+                    if self.use_yolo:
+                        self.mm_extractor.unload_dino()
+                    else:
+                        self.mm_extractor = None
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
     # TODO: Implement proper frame pre-processing
     def forward(self, inputs, mode='train'):

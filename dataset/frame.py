@@ -16,6 +16,7 @@ import torchvision
 from tqdm import tqdm
 import pickle
 import math
+import re
 
 #Local imports
 
@@ -26,6 +27,131 @@ import math
 DEFAULT_PAD_LEN = 5
 FPS_SN = 25 # Remember to change value in util.io if you change it here
 
+def _resolve_dino_npy_path(dino_root, frame_dir, base_path):
+    """Risolve il file .npy delle feature DINOv2 corrispondente a base_path."""
+    norm_base = os.path.normpath(base_path)
+    norm_frame_dir = os.path.normpath(frame_dir)
+    norm_dino_root = os.path.normpath(dino_root)
+
+    try:
+        rel = os.path.relpath(norm_base, norm_frame_dir)
+    except ValueError:
+        rel = '..'
+
+    # Fallback con realpath se uno dei due percorsi passa da un symlink
+    if rel.startswith('..'):
+        try:
+            rel = os.path.relpath(os.path.realpath(norm_base), os.path.realpath(norm_frame_dir))
+        except ValueError:
+            rel = '..'
+
+    if rel.startswith('..'):
+        raise ValueError(
+            f"Impossibile ricavare il path relativo tra base_path='{norm_base}' "
+            f"e frame_dir='{norm_frame_dir}'."
+        )
+
+    rel_variants = [rel]
+    parts = rel.split(os.sep)
+    root_split = os.path.basename(norm_dino_root)
+    if len(parts) > 1 and (parts[0] == root_split or parts[0] in ('train', 'val', 'valid', 'test')):
+        rel_variants.append(os.path.join(*parts[1:]))
+
+    candidates = []
+    for r in rel_variants:
+        candidates.append(os.path.join(norm_dino_root, r + '.npy'))
+        # Gestisce il caso in cui su disco i file siano clip1.npy invece di clip_1.npy
+        alt = re.sub(r'clip_(\d+)$', r'clip\1', r)
+        if alt != r:
+            candidates.append(os.path.join(norm_dino_root, alt + '.npy'))
+
+    seen = set()
+    unique_candidates = []
+    for c in candidates:
+        if c not in seen:
+            seen.add(c)
+            unique_candidates.append(c)
+
+    for c in unique_candidates:
+        if os.path.isfile(c):
+            return c
+
+    raise FileNotFoundError(
+        "File feature DINOv2 non trovato.\n"
+        f"  base_path : {norm_base}\n"
+        f"  dino_root : {norm_dino_root}\n"
+        f"  provati   : {unique_candidates}"
+    )
+
+
+def load_dino_clip_from_frame_nums(
+    dino_root,
+    frame_dir,
+    base_path,
+    frame_nums,
+    valid_mask=None,
+    dino_stride=4,
+    dino_offset=0,
+):
+    """Carica slice DINOv2 offline in float16 -> tensore (S, C, H, W)."""
+    if not frame_nums:
+        raise ValueError(f"Lista frame vuota per feature DINOv2 su {base_path}")
+
+    npy_path = _resolve_dino_npy_path(dino_root, frame_dir, base_path)
+    feat_mm = np.load(npy_path, mmap_mode='r')
+    try:
+        idx_arr = np.asarray(frame_nums, dtype=np.int64)
+        # Half-up rounding: evita duplicazioni [2, 2, 4, 4] di np.round quando (idx - offset) % stride == stride/2
+        s_idx = np.floor((idx_arr - dino_offset) / dino_stride + 0.5).astype(np.int64)
+        s_idx = np.clip(s_idx, 0, feat_mm.shape[0] - 1)
+        arr = np.array(feat_mm[s_idx], copy=True)
+    finally:
+        mm = getattr(feat_mm, '_mmap', None)
+        if mm is not None:
+            mm.close()
+
+    if valid_mask is not None:
+        valid_arr = np.asarray(valid_mask, dtype=bool)
+        if not valid_arr.all():
+            arr[~valid_arr] = 0
+
+    return torch.from_numpy(arr)
+
+
+def load_dino_clip_from_paths(
+    dino_root,
+    frame_dir,
+    paths,
+    start_index,
+    end_index,
+    stride=1,
+    dino_stride=4,
+    dino_offset=0,
+):
+    """Allinea le feature DINOv2 a FrameReader.load_frames(...)[start_index:end_index]."""
+    base_path, start, pad_start, pad_end, _, length = paths
+    n_valid = max(0, length - pad_start - pad_end)
+    frame_nums = []
+    valid_mask = []
+    for t in range(start_index, end_index):
+        j = t - pad_start
+        if 0 <= j < n_valid:
+            frame_nums.append(start + j * stride)
+            valid_mask.append(True)
+        else:
+            frame_nums.append(0)
+            valid_mask.append(False)
+
+    return load_dino_clip_from_frame_nums(
+        dino_root,
+        frame_dir,
+        base_path,
+        frame_nums,
+        valid_mask=valid_mask,
+        dino_stride=dino_stride,
+        dino_offset=dino_offset,
+    )
+    
 # Main dataset for training and validation
 class ActionSpotDataset(Dataset):
 
@@ -54,8 +180,11 @@ class ActionSpotDataset(Dataset):
             use_actionness = False,         # Use actionness instead of EOS
             use_anchors = False,            # Use temporal anchors for the model
             cheating_dataset = False,       # Cheating dataset that gives model anticipation frames instead of observed frames
-            cheating_range = None           # Range of video to provide when cheating
+            cheating_range = None,           # Range of video to provide when cheating
             # TODO: Add a specific observation percentage when doing test dataset
+            dino_feat_dir = None,           # Cartella feature DINOv2 dello split (es. ./data/dino_feats/train)
+            dino_stride = 4,                # Stride temporale usato in estrazione DINOv2
+            dino_offset = 0                 # Offset iniziale usato in estrazione DINOv2
     ):
         self._src_file = label_file
         self._labels = load_json(label_file)
@@ -91,6 +220,10 @@ class ActionSpotDataset(Dataset):
         self._use_anchors = use_anchors
         self._cheating_dataset = cheating_dataset
         self._cheating_range = cheating_range
+        self._dino_feat_dir = dino_feat_dir or None
+        self._dino_stride = dino_stride
+        self._dino_offset = dino_offset
+        
         assert not (anticipate_background and use_actionness), "Cannot anticipate background and use actionness at the same time"
         if use_anchors: assert (use_anchors and (anticipate_background or use_actionness)), "Cannot use anchors with EOS, needs to use background or actionness"
         self.NONE = 0
@@ -332,6 +465,7 @@ class ActionSpotDataset(Dataset):
             # Get observed frames
             cheating_start = int(self._cheating_range[0]*vid_len)
             cheating_end = int(self._cheating_range[1]*vid_len)
+            obs_start, obs_end = cheating_start, cheating_end
             frames = self._frame_reader.load_frames(frames_path, cheating_start, cheating_end, pad=True, stride=self._stride)
             observed_frames = frames[cheating_start:cheating_end]
             # Create array with ground truth label for each frame
@@ -351,6 +485,7 @@ class ActionSpotDataset(Dataset):
             # Get observed frames
             frames = self._frame_reader.load_frames(frames_path, 0, observed_len, pad=True, stride=self._stride)
             observed_frames = frames[:observed_len]
+            obs_start, obs_end = 0, observed_len
             # Create array with ground truth label for each frame
             past_labels = np.zeros(len(observed_frames))
             observed_labels_idx = all_labels_offsets < observed_len
@@ -414,6 +549,19 @@ class ActionSpotDataset(Dataset):
                 'future_offset':torch.tensor(anchor_offset if self._use_anchors else future_offsets, dtype=torch.float32),
                 'future_target':torch.tensor(anchor_labels if self._use_anchors else future_labels, dtype=torch.float32),
                 'actionness':torch.tensor(actionness, dtype=torch.float32)}
+        
+        if self._dino_feat_dir is not None:
+          item['dino'] = load_dino_clip_from_paths(
+              self._dino_feat_dir,
+              self._frame_reader._frame_dir,
+              frames_path,
+              obs_start,
+              obs_end,
+              stride=self._stride,
+              dino_stride=self._dino_stride,
+              dino_offset=self._dino_offset,
+          )
+          
         return item
 
     def __getitem__(self, unused):
@@ -441,9 +589,13 @@ class ActionSpotDataset(Dataset):
         b_trans_future_target = torch.nn.utils.rnn.pad_sequence(b_trans_future_target, batch_first=True, padding_value=self._label_pad_idx)
         b_actionness = torch.nn.utils.rnn.pad_sequence(b_actionness, batch_first=True, padding_value=self._label_pad_idx)
 
-        batch = [b_features, b_past_label, b_trans_future_off, b_trans_future_target, b_actionness]
+        out_batch = [b_features, b_past_label, b_trans_future_off, b_trans_future_target, b_actionness]
+        if 'dino' in batch[0]:
+            b_dino = [item['dino'] for item in batch]
+            b_dino = torch.nn.utils.rnn.pad_sequence(b_dino, batch_first=True, padding_value=0)  # [B, S, C, H, W]
+            out_batch.append(b_dino)
 
-        return batch
+        return out_batch
 
     def __len__(self):
         return self._dataset_len
@@ -593,6 +745,9 @@ class ActionAnticipationVideoDataset(Dataset):
             obs_len,                        # Number of frames to observe
             stride=1,                       # Downsample frame rate
             dataset = 'soccernetballanticipation',
+            dino_feat_dir = None,
+            dino_stride = 4,
+            dino_offset = 0,
     ):
         if not dataset == 'soccernetballanticipation':
             print("For evaluating on datasets other than the Ball Action Anticipation dataset use the ActionSpotVideoDataset class")
@@ -605,6 +760,9 @@ class ActionAnticipationVideoDataset(Dataset):
         self._pred_len = math.ceil(5*FPS_SN/stride) # Hard coded to 5 seconds
         self._stride = stride
         self._dataset = dataset
+        self._dino_feat_dir = dino_feat_dir or None
+        self._dino_stride = dino_stride
+        self._dino_offset = dino_offset
 
         self._frame_reader = FrameReaderVideo(frame_dir, dataset = dataset)
 
@@ -632,10 +790,12 @@ class ActionAnticipationVideoDataset(Dataset):
 
     def __getitem__(self, idx):
         video_name, base_dir, clip_num, clip_end = self._clips[idx]
+        
+        start_frame = clip_end - self._obs_len * self._stride
 
         # Load the observed frames from the end of the clip, such that they are the frames right behind the anticipation window
         frames = self._frame_reader.load_frames(
-                video_name, clip_end - self._obs_len*self._stride, clip_end,
+                video_name, start_frame, clip_end,
                 0, self._obs_len, pad=False, stride=self._stride)
         
         labels = self._annotations[base_dir][clip_num]
@@ -646,8 +806,23 @@ class ActionAnticipationVideoDataset(Dataset):
             labels_array[int((int(l['position'])/1000*FPS_SN/self._stride)-(clip_end/self._stride))] = self._class_dict[l['label']]
             visibility_array[int((int(l['position'])/1000*FPS_SN/self._stride)-(clip_end/self._stride))] = -1 if l['visibility'] == "not shown" else 1
 
-        return {'video': base_dir, 'clip': video_name, 'clip_num': clip_num, 'frame': frames,
-                'label': labels_array, 'visibility': visibility_array}
+        item = {'video': base_dir, 'clip': video_name, 'clip_num': clip_num, 'frame': frames,
+              'label': labels_array, 'visibility': visibility_array}
+        if self._dino_feat_dir is not None and torch.is_tensor(frames):
+            base_path = os.path.join(self._frame_reader._frame_dir, video_name)
+            frame_nums = list(range(start_frame, clip_end, self._stride))[:frames.shape[0]]
+            valid_mask = [fn >= 0 for fn in frame_nums]
+            safe_nums = [fn if fn >= 0 else 0 for fn in frame_nums]
+            item['dino'] = load_dino_clip_from_frame_nums(
+                self._dino_feat_dir,
+                self._frame_reader._frame_dir,
+                base_path,
+                safe_nums,
+                valid_mask=valid_mask,
+                dino_stride=self._dino_stride,
+                dino_offset=self._dino_offset,
+            )
+        return item
     
     # Returns relevant information about each video (split)
     @property

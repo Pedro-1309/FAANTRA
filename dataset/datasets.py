@@ -42,6 +42,21 @@ def get_datasets(args, label_pad_idx, n_class):
         'use_anchors': args.use_anchors, 'cheating_dataset': args.cheating_dataset,
         'cheating_range': args.cheating_range,
     }
+    
+    use_off_train = getattr(args, 'use_offline_dino', False)
+    use_off_val = getattr(args, 'use_offline_dino_val', use_off_train)
+    dino_root = getattr(args, 'dino_feat_dir', None)
+
+    train_dino_kwargs = {
+        'dino_feat_dir': os.path.join(dino_root, 'train') if (use_off_train and dino_root) else None,
+        'dino_stride': getattr(args, 'dino_stride', 4),
+        'dino_offset': getattr(args, 'dino_offset', 0),
+    }
+    val_dino_kwargs = {
+        'dino_feat_dir': os.path.join(dino_root, 'valid') if (use_off_val and dino_root) else None,
+        'dino_stride': getattr(args, 'dino_stride', 4),
+        'dino_offset': getattr(args, 'dino_offset', 0),
+    }
 
     # Create training dataset
     print('Dataset size:', dataset_len)
@@ -50,14 +65,14 @@ def get_datasets(args, label_pad_idx, n_class):
             classes, os.path.join('data', args.dataset, 'train.json'),
             args.frame_dir, args.store_dir, args.store_mode, 
             args.clip_len, dataset_len,
-            label_pad_idx, n_class, **dataset_kwargs)
+            label_pad_idx, n_class, **dataset_kwargs, **train_dino_kwargs)
         print("Cheating training dataset")
     else:
         train_data = ActionSpotDataset(
             classes, os.path.join('data', args.dataset, 'train.json'),
             args.frame_dir, args.store_dir, args.store_mode, 
             args.clip_len, dataset_len,
-            label_pad_idx, n_class, **dataset_kwargs)
+            label_pad_idx, n_class, **dataset_kwargs, **train_dino_kwargs)
     train_data.print_info()
 
     # Create validation dataset
@@ -66,14 +81,14 @@ def get_datasets(args, label_pad_idx, n_class):
             classes, os.path.join('data', args.dataset, 'val.json'),
             args.frame_dir, args.store_dir, args.store_mode,
             args.clip_len, dataset_len // 4,
-            label_pad_idx, n_class, **dataset_kwargs)
+            label_pad_idx, n_class, **dataset_kwargs, **val_dino_kwargs)
         print("Cheating validation dataset")
     else:
         val_data = ActionSpotDataset(
             classes, os.path.join('data', args.dataset, 'val.json'),
             args.frame_dir, args.store_dir, args.store_mode,
             args.clip_len, dataset_len // 4,
-            label_pad_idx, n_class, **dataset_kwargs)
+            label_pad_idx, n_class, **dataset_kwargs, **val_dino_kwargs)
     val_data.print_info()
 
     val_data_frames = None     

@@ -46,6 +46,7 @@
     "yolo_weights": "yolo26m.pt",
     "dino_name": "dinov2_vitb14_reg",
     "use_offline_dino": true,
+    "use_offline_dino_val": true,
     "dino_feat_dir": "./data/dino_feats",
     "dino_dim": 768,
     "dino_stride": 4,
@@ -55,5 +56,6 @@
     "fusion_kernel": 3,
     "fusion_branch_ch": 128,
     "fusion_dropout": 0.1,
+    "fusion_use_amp": false,
     "yolo_pool": "max"
 }

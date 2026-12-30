@@ -61,17 +61,23 @@ def train(args, model, train_loader, val_loader, optimizer, scheduler, criterion
         for i, data in enumerate(train_loop):
             step_log_dict = {"train/step": epoch*len(train_loader) + i+1}
             postfix_kwargs = {"loss": 0}
-            features, past_label, trans_off_future, trans_future_target, target_actionness = data
+            if len(data) == 6:
+                features, past_label, trans_off_future, trans_future_target, target_actionness, dino_feats = data
+            else:
+                features, past_label, trans_off_future, trans_future_target, target_actionness = data
+                dino_feats = None
             features = features.to(device) #[B, S, C]
             past_label = past_label.to(device) #[B, S]
             trans_off_future = trans_off_future.to(device)
             trans_future_target = trans_future_target.to(device)
-            trans_off_future_mask = (trans_off_future != pad_idx).long().to(device) # Mask off padding in ground truth predictions. Not relevant when using background
+            trans_off_future_mask = (trans_off_future != pad_idx).long().to(device)
             target_actionness = target_actionness.to(device)
 
-            target_off = trans_off_future*trans_off_future_mask # Mask off padding in ground truth offsets. Not relevant when using background
+            target_off = trans_off_future*trans_off_future_mask
             target = trans_future_target
-            inputs = (features, past_label)
+            if dino_feats is not None:
+                dino_feats = dino_feats.to(device, non_blocking=True)
+            inputs = (features, past_label, dino_feats) if dino_feats is not None else (features, past_label)
 
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
                 outputs = model(inputs)
@@ -264,176 +270,195 @@ def train(args, model, train_loader, val_loader, optimizer, scheduler, criterion
         val_total_seg_correct = 0
         val_loop = tqdm(val_loader)
         model.eval()
-        with torch.no_grad():
-            for j, data in enumerate(val_loop):
-                #print(j)
-                step_log_dict = {"val/step": epoch*len(val_loader) + j+1}
-                postfix_kwargs = {"loss": 0}
-                features, past_label, trans_off_future, trans_future_target, target_actionness = data
-                features = features.to(device) #[B, S, C]
-                past_label = past_label.to(device) #[B, S]
-                trans_off_future = trans_off_future.to(device)
-                trans_future_target = trans_future_target.to(device)
-                trans_off_future_mask = (trans_off_future != pad_idx).long().to(device) # Mask off padding in ground truth predictions. Not relevant when using background
-                target_actionness = target_actionness.to(device)
+        
+        core_model = model.module if hasattr(model, "module") else model
+        val_uses_online = (
+            getattr(core_model, "use_offline_dino", False)
+            and not getattr(args, "use_offline_dino_val", args.use_offline_dino)
+        )
+        if val_uses_online:
+            core_model.set_online_dino(True)
 
-                target_off = trans_off_future*trans_off_future_mask # Mask off padding in ground truth offsets. Not relevant when using background
-                target = trans_future_target
-                inputs = features
+        try:
+            with torch.no_grad():
+                for j, data in enumerate(val_loop):
+                    step_log_dict = {"val/step": epoch*len(val_loader) + j+1}
+                    postfix_kwargs = {"loss": 0}
+                    if len(data) == 6:
+                        features, past_label, trans_off_future, trans_future_target, target_actionness, dino_feats = data
+                    else:
+                        features, past_label, trans_off_future, trans_future_target, target_actionness = data
+                        dino_feats = None
+                    features = features.to(device) #[B, S, C]
+                    past_label = past_label.to(device) #[B, S]
+                    trans_off_future = trans_off_future.to(device)
+                    trans_future_target = trans_future_target.to(device)
+                    trans_off_future_mask = (trans_off_future != pad_idx).long().to(device)
+                    target_actionness = target_actionness.to(device)
 
-                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                    outputs = model(inputs, mode="validation")
-                outputs = {k: v.float() if torch.is_tensor(v) else v for k, v in outputs.items()}
-                losses = 0
-                
-                ########################################
-                # Past segmentation (Auxilary task)
-                ########################################
-                if args.seg :
-                    output_seg = outputs['seg']
-                    B, T, C = output_seg.size()
-                    output_seg = output_seg.view(-1, C).to(device)
-                    target_past_label = past_label.view(-1)
-                    class_weights = torch.tensor(args.class_weights, device=device)
-                    # Calculate loss and accuracy
-                    loss_seg, n_seg_correct, n_seg_total, seg_class_stats = cal_performance(output_seg, target_past_label, pad_idx, class_weights=class_weights)
-                    losses += loss_seg
-                    val_total_seg += n_seg_total
-                    val_total_seg_correct += n_seg_correct
-                    val_epoch_loss_seg += loss_seg.item()
-                    step_log_dict["val/seg_loss"] = loss_seg.item()
-                    postfix_kwargs["loss_seg"] = loss_seg.item()
-                    # Record loss, accuracy and class-wise statistics for auxilary task
-                    if n_seg_total == 0:
-                        step_log_dict["val/seg_acc"] = 1
-                        postfix_kwargs["acc_seg"] = 1
-                    else:
-                        step_log_dict["val/seg_acc"] = n_seg_correct/n_seg_total
-                        postfix_kwargs["acc_seg"] = n_seg_correct/n_seg_total
-                    if val_epoch_class_stats_seg is None:
-                        val_epoch_class_stats_seg = seg_class_stats
-                    else:
-                        for class_key in seg_class_stats.keys():
-                            for class_stat in seg_class_stats[class_key].keys():
-                                val_epoch_class_stats_seg[class_key][class_stat] += seg_class_stats[class_key][class_stat]
-                
-                ########################################
-                # Future anticipation (Main task)
-                ########################################
-                if args.anticipate:
-                    ########################################
-                    # Prediction processing
-                    ########################################
-                    output = outputs['action']
-                    # Perform CALF matching of predictions and ground truth if needed
-                    if args.CALF_matching:
-                        if args.CALF_probability_matching:
-                            output, output_off, output_actionness = CALF_matching2(output, target, outputs['offset'], target_off, pad_idx, use_actionness=use_actionness,
-                                                                                   output_actionness=outputs['actionness'] if use_actionness else None,
-                                                                                   target_actionness=target_actionness if use_actionness else None)
-                        else:
-                            output, output_off, output_actionness = CALF_matching(output, target, outputs['offset'], target_off, pad_idx, use_actionness=use_actionness,
-                                                                                  output_actionness=outputs['actionness'] if use_actionness else None,
-                                                                                  target_actionness=target_actionness if use_actionness else None)
-                    B, T, C = output.size()
-                    output = output.view(-1, C).to(device)
-                    target = target.contiguous().view(-1)
-                    # Shift target by 1 if using actionness, so that it matches the predictions that do not have background/eos class
-                    # Does not shift padding predictions
-                    target = torch.where(target == pad_idx, target, target - 1) if use_actionness or BCE_with_actionness else target
-                    class_weights = torch.tensor(args.class_weights, device=device)
-                    class_weights[0] = args.eos_weight  # Replace background weight with EOS weight
-                    # Calculate prediction loss and accuracy
-                    if use_actionness or BCE_with_actionness:
-                        loss, n_correct, n_total, class_stats = cal_performance(output, target, pad_idx, loss_func=loss_func, class_weights=class_weights[1:], actionness=True)
-                    else:
-                        loss, n_correct, n_total, class_stats = cal_performance(output, target, pad_idx, loss_func=loss_func, class_weights=class_weights, actionness=use_actionness)
-                    acc = 1 if n_total == 0 else n_correct / n_total
-                    # Actionness gets NaN CE_loss at the start of an epoch and I do not know why.
-                    # So this is how I chose to sweep the issue under the rug
-                    loss = torch.nan_to_num(loss)
-                    losses += loss
-                    val_total_class += n_total
-                    val_total_class_correct += n_correct
-                    val_epoch_loss_class += loss.item()
+                    target_off = trans_off_future*trans_off_future_mask
+                    target = trans_future_target
+                    if dino_feats is not None:
+                        dino_feats = dino_feats.to(device, non_blocking=True)
+                    inputs = (features, dino_feats) if dino_feats is not None else features
 
-                    ########################################
-                    # Offset processing
-                    ########################################
-                    output_off = output_off if args.CALF_matching else outputs['offset']
-                    # Normalize offset to be between 0-1 instead of 0-num_frames
-                    transformed_output_off = normalize_offset(output_off, trans_off_future_mask, num_pred_frames)
-                    transformed_target_off = normalize_offset(target_off, trans_off_future_mask, num_pred_frames)
-                    # Calculate offset loss and 1s accuracy
-                    if torch.sum(trans_off_future_mask) == 0:
-                        loss_off = torch.sum(criterion(transformed_output_off, transformed_target_off))
-                    else:
-                        loss_off = torch.sum(criterion(transformed_output_off, transformed_target_off)) / \
-                        torch.sum(trans_off_future_mask)
-                    loss_off *= offset_loss_weight
-                    losses += loss_off
-                    val_epoch_loss_off += loss_off.item()
-                    # Get offset accuracy in 1 second intervals
-                    unrolled_output_off = output_off.view(-1)
-                    unrolled_target_off = target_off.view(-1)
-                    unrolled_off_mask = trans_off_future_mask.view(-1)
-                    off_correct = 0
-                    for d in range(len(unrolled_target_off)):
-                        if unrolled_off_mask[d]:
-                            if (unrolled_output_off[d] - unrolled_target_off[d]).abs() <= 25/STRIDE_SNB:
-                                off_correct += 1
+                    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                        outputs = model(inputs, mode="validation")
+                    outputs = {k: v.float() if torch.is_tensor(v) else v for k, v in outputs.items()}
+                    losses = 0
                     
                     ########################################
-                    # Actionness processing
+                    # Past segmentation (Auxilary task)
                     ########################################
-                    if use_actionness:
-                        # Calculate actionness loss
-                        output_actionness = output_actionness if args.CALF_matching else outputs['actionness']
-                        output_actionness = output_actionness.view(-1).to(device)
-                        target_actionness = target_actionness.contiguous().view(-1)
-                        actionness_loss, actionness_stats = cal_actionness_performance(output_actionness, target_actionness, threshold=0.5)
-                        losses += actionness_loss
-                        val_epoch_loss_actionness += actionness_loss.item()
-
-                    # Record and display main task training statistics
-                    val_total_off_correct += off_correct
-                    step_log_dict["val/CE_acc"] = acc
-                    step_log_dict["val/CE_loss"] = loss.item()
-                    step_log_dict["val/offset_loss"] = loss_off.item()
-                    step_log_dict["val/offset_acc@1s"] = 1 if n_total == 0 else off_correct/n_total
-                    if use_actionness: step_log_dict["val/actionness_acc"] = (actionness_stats["TP"] + actionness_stats["TN"]) / (actionness_stats["TP"] + actionness_stats["FN"] + actionness_stats["FP"] + actionness_stats["TN"])
-                    postfix_kwargs["loss_CE"] = loss.item()
-                    postfix_kwargs["loss_offset"] = loss_off.item()
-                    postfix_kwargs["acc_ant"] = acc
-                    postfix_kwargs["acc_offset"] = 1 if n_total == 0 else off_correct/n_total
-                    if use_actionness: postfix_kwargs["acc_actionness"] = (actionness_stats["TP"] + actionness_stats["TN"]) / (actionness_stats["TP"] + actionness_stats["FN"] + actionness_stats["FP"] + actionness_stats["TN"])
-                    if val_epoch_class_stats is None:
-                        val_epoch_class_stats = class_stats
-                    else:
-                        for class_key in class_stats.keys():
-                            for class_stat in class_stats[class_key].keys():
-                                val_epoch_class_stats[class_key][class_stat] += class_stats[class_key][class_stat]
-                    if use_actionness:
-                        if val_epoch_actionness_stats is None:
-                            val_epoch_actionness_stats = actionness_stats
+                    if args.seg :
+                        output_seg = outputs['seg']
+                        B, T, C = output_seg.size()
+                        output_seg = output_seg.view(-1, C).to(device)
+                        target_past_label = past_label.view(-1)
+                        class_weights = torch.tensor(args.class_weights, device=device)
+                        # Calculate loss and accuracy
+                        loss_seg, n_seg_correct, n_seg_total, seg_class_stats = cal_performance(output_seg, target_past_label, pad_idx, class_weights=class_weights)
+                        losses += loss_seg
+                        val_total_seg += n_seg_total
+                        val_total_seg_correct += n_seg_correct
+                        val_epoch_loss_seg += loss_seg.item()
+                        step_log_dict["val/seg_loss"] = loss_seg.item()
+                        postfix_kwargs["loss_seg"] = loss_seg.item()
+                        # Record loss, accuracy and class-wise statistics for auxilary task
+                        if n_seg_total == 0:
+                            step_log_dict["val/seg_acc"] = 1
+                            postfix_kwargs["acc_seg"] = 1
                         else:
-                            for stat_key in actionness_stats.keys():
-                                val_epoch_actionness_stats[stat_key] += actionness_stats[stat_key]
+                            step_log_dict["val/seg_acc"] = n_seg_correct/n_seg_total
+                            postfix_kwargs["acc_seg"] = n_seg_correct/n_seg_total
+                        if val_epoch_class_stats_seg is None:
+                            val_epoch_class_stats_seg = seg_class_stats
+                        else:
+                            for class_key in seg_class_stats.keys():
+                                for class_stat in seg_class_stats[class_key].keys():
+                                    val_epoch_class_stats_seg[class_key][class_stat] += seg_class_stats[class_key][class_stat]
+                    
+                    ########################################
+                    # Future anticipation (Main task)
+                    ########################################
+                    if args.anticipate:
+                        ########################################
+                        # Prediction processing
+                        ########################################
+                        output = outputs['action']
+                        # Perform CALF matching of predictions and ground truth if needed
+                        if args.CALF_matching:
+                            if args.CALF_probability_matching:
+                                output, output_off, output_actionness = CALF_matching2(output, target, outputs['offset'], target_off, pad_idx, use_actionness=use_actionness,
+                                                                                    output_actionness=outputs['actionness'] if use_actionness else None,
+                                                                                    target_actionness=target_actionness if use_actionness else None)
+                            else:
+                                output, output_off, output_actionness = CALF_matching(output, target, outputs['offset'], target_off, pad_idx, use_actionness=use_actionness,
+                                                                                    output_actionness=outputs['actionness'] if use_actionness else None,
+                                                                                    target_actionness=target_actionness if use_actionness else None)
+                        B, T, C = output.size()
+                        output = output.view(-1, C).to(device)
+                        target = target.contiguous().view(-1)
+                        # Shift target by 1 if using actionness, so that it matches the predictions that do not have background/eos class
+                        # Does not shift padding predictions
+                        target = torch.where(target == pad_idx, target, target - 1) if use_actionness or BCE_with_actionness else target
+                        class_weights = torch.tensor(args.class_weights, device=device)
+                        class_weights[0] = args.eos_weight  # Replace background weight with EOS weight
+                        # Calculate prediction loss and accuracy
+                        if use_actionness or BCE_with_actionness:
+                            loss, n_correct, n_total, class_stats = cal_performance(output, target, pad_idx, loss_func=loss_func, class_weights=class_weights[1:], actionness=True)
+                        else:
+                            loss, n_correct, n_total, class_stats = cal_performance(output, target, pad_idx, loss_func=loss_func, class_weights=class_weights, actionness=use_actionness)
+                        acc = 1 if n_total == 0 else n_correct / n_total
+                        # Actionness gets NaN CE_loss at the start of an epoch and I do not know why.
+                        # So this is how I chose to sweep the issue under the rug
+                        loss = torch.nan_to_num(loss)
+                        losses += loss
+                        val_total_class += n_total
+                        val_total_class_correct += n_correct
+                        val_epoch_loss_class += loss.item()
+
+                        ########################################
+                        # Offset processing
+                        ########################################
+                        output_off = output_off if args.CALF_matching else outputs['offset']
+                        # Normalize offset to be between 0-1 instead of 0-num_frames
+                        transformed_output_off = normalize_offset(output_off, trans_off_future_mask, num_pred_frames)
+                        transformed_target_off = normalize_offset(target_off, trans_off_future_mask, num_pred_frames)
+                        # Calculate offset loss and 1s accuracy
+                        if torch.sum(trans_off_future_mask) == 0:
+                            loss_off = torch.sum(criterion(transformed_output_off, transformed_target_off))
+                        else:
+                            loss_off = torch.sum(criterion(transformed_output_off, transformed_target_off)) / \
+                            torch.sum(trans_off_future_mask)
+                        loss_off *= offset_loss_weight
+                        losses += loss_off
+                        val_epoch_loss_off += loss_off.item()
+                        # Get offset accuracy in 1 second intervals
+                        unrolled_output_off = output_off.view(-1)
+                        unrolled_target_off = target_off.view(-1)
+                        unrolled_off_mask = trans_off_future_mask.view(-1)
+                        off_correct = 0
+                        for d in range(len(unrolled_target_off)):
+                            if unrolled_off_mask[d]:
+                                if (unrolled_output_off[d] - unrolled_target_off[d]).abs() <= 25/STRIDE_SNB:
+                                    off_correct += 1
+                        
+                        ########################################
+                        # Actionness processing
+                        ########################################
+                        if use_actionness:
+                            # Calculate actionness loss
+                            output_actionness = output_actionness if args.CALF_matching else outputs['actionness']
+                            output_actionness = output_actionness.view(-1).to(device)
+                            target_actionness = target_actionness.contiguous().view(-1)
+                            actionness_loss, actionness_stats = cal_actionness_performance(output_actionness, target_actionness, threshold=0.5)
+                            losses += actionness_loss
+                            val_epoch_loss_actionness += actionness_loss.item()
+
+                        # Record and display main task training statistics
+                        val_total_off_correct += off_correct
+                        step_log_dict["val/CE_acc"] = acc
+                        step_log_dict["val/CE_loss"] = loss.item()
+                        step_log_dict["val/offset_loss"] = loss_off.item()
+                        step_log_dict["val/offset_acc@1s"] = 1 if n_total == 0 else off_correct/n_total
+                        if use_actionness: step_log_dict["val/actionness_acc"] = (actionness_stats["TP"] + actionness_stats["TN"]) / (actionness_stats["TP"] + actionness_stats["FN"] + actionness_stats["FP"] + actionness_stats["TN"])
+                        postfix_kwargs["loss_CE"] = loss.item()
+                        postfix_kwargs["loss_offset"] = loss_off.item()
+                        postfix_kwargs["acc_ant"] = acc
+                        postfix_kwargs["acc_offset"] = 1 if n_total == 0 else off_correct/n_total
+                        if use_actionness: postfix_kwargs["acc_actionness"] = (actionness_stats["TP"] + actionness_stats["TN"]) / (actionness_stats["TP"] + actionness_stats["FN"] + actionness_stats["FP"] + actionness_stats["TN"])
+                        if val_epoch_class_stats is None:
+                            val_epoch_class_stats = class_stats
+                        else:
+                            for class_key in class_stats.keys():
+                                for class_stat in class_stats[class_key].keys():
+                                    val_epoch_class_stats[class_key][class_stat] += class_stats[class_key][class_stat]
+                        if use_actionness:
+                            if val_epoch_actionness_stats is None:
+                                val_epoch_actionness_stats = actionness_stats
+                            else:
+                                for stat_key in actionness_stats.keys():
+                                    val_epoch_actionness_stats[stat_key] += actionness_stats[stat_key]
 
 
-                # Record and display full training statistics for the iteration
-                val_epoch_loss += losses.item()
-                step_log_dict["val/full_loss"] = losses.item()
-                postfix_kwargs["loss"] = losses.item()
-                val_loop.set_description(f"Epoch [{epoch+1}/{args.epochs}]")
-                val_loop.set_postfix(**postfix_kwargs)
-                if args.seg:
-                    inv_class_dict[0] = "BACKGROUND"
-                    step_log_dict = log_class_metrics(step_log_dict, seg_class_stats, "val/seg", inv_class_dict)
-                if args.anticipate:
-                    inv_class_dict[0] = "EOS"
-                    step_log_dict = log_class_metrics(step_log_dict, class_stats, "val/anticipate", inv_class_dict)
-                wandb.log(step_log_dict)
+                    # Record and display full training statistics for the iteration
+                    val_epoch_loss += losses.item()
+                    step_log_dict["val/full_loss"] = losses.item()
+                    postfix_kwargs["loss"] = losses.item()
+                    val_loop.set_description(f"Epoch [{epoch+1}/{args.epochs}]")
+                    val_loop.set_postfix(**postfix_kwargs)
+                    if args.seg:
+                        inv_class_dict[0] = "BACKGROUND"
+                        step_log_dict = log_class_metrics(step_log_dict, seg_class_stats, "val/seg", inv_class_dict)
+                    if args.anticipate:
+                        inv_class_dict[0] = "EOS"
+                        step_log_dict = log_class_metrics(step_log_dict, class_stats, "val/anticipate", inv_class_dict)
+                    wandb.log(step_log_dict)
+        finally:
+            if val_uses_online:
+                core_model.set_online_dino(False)
+                
 
         ########################################
         # Full epoch statistics
@@ -498,7 +523,7 @@ def train(args, model, train_loader, val_loader, optimizer, scheduler, criterion
         if not os.path.exists(save_path):
             os.makedirs(save_path)
             
-        features = past_label = inputs = outputs = losses = None
+        features = past_label = inputs = outputs = losses = dino_feats = None
         if args.seg:
             output_seg = target_past_label = loss_seg = None
         if args.anticipate:

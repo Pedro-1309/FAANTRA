@@ -119,5 +119,7 @@ def update_args(args, config):
     args.dino_dim = config.get("dino_dim", 768)
     args.dino_stride = config.get("dino_stride", 4)
     args.dino_offset = config.get("dino_offset", 0)
+    args.use_offline_dino_val = config.get("use_offline_dino_val", args.use_offline_dino)
+    args.fusion_use_amp = config.get("fusion_use_amp", False)
     
     return args

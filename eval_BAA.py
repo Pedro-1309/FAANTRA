@@ -132,104 +132,112 @@ def evaluate_BAA(split, model, n_class, classes_dict, pad_index, args, test=Fals
             target_labels[video] = np.ones_like(actual_labels[video]) * pad_index
             target_visibility[video] = np.zeros_like(actual_visibility[video])
 
-
-        with torch.no_grad():
-            for clip in tqdm(DataLoader(
-                    split_data, num_workers=4 * 2, pin_memory=True,
-                    batch_size=INFERENCE_BATCH_SIZE, shuffle=False
-            )):
-                # Get predictions from model
-                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=False):
-                    outputs = model(clip['frame'][:,:obs_len], mode="test")
-                # Remove join training classes if joint training is used
-                if jointtrain_exists:
-                    batch_pred_scores = outputs['action'][...,:model_head1_sizes[1]].softmax(dim=2).detach().cpu().numpy()
-                else:
-                    batch_pred_scores = outputs['action'].softmax(dim=2).detach().cpu().numpy()
-                # Add a background/EOS class for compatibility with the evaluation script
-                # Since with actionness the model does not predict the background class
-                # Mainly because the background index is removed in aux_evaluate, and we do not want to remove the first class instead.
-                if use_actionness:
-                    # Get actionness scores
+        core_model = model.module if hasattr(model, "module") else model
+        switched_online = getattr(core_model, "use_offline_dino", False)
+        if switched_online:
+            core_model.set_online_dino(True)
+            
+        try:
+            with torch.no_grad():
+                for clip in tqdm(DataLoader(
+                        split_data, num_workers=4 * 2, pin_memory=True,
+                        batch_size=INFERENCE_BATCH_SIZE, shuffle=False
+                )):
+                    # Get predictions from model
+                    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=False):
+                        outputs = model(clip['frame'][:,:obs_len], mode="test")
+                    # Remove join training classes if joint training is used
                     if jointtrain_exists:
-                        batch_actionness = outputs['actionness'][...,:args.n_query].sigmoid().detach().cpu().numpy()
+                        batch_pred_scores = outputs['action'][...,:model_head1_sizes[1]].softmax(dim=2).detach().cpu().numpy()
                     else:
-                        batch_actionness = outputs['actionness'].sigmoid().detach().cpu().numpy()
-                    # Add a background/EOS class
-                    temp = np.zeros((batch_pred_scores.shape[0], batch_pred_scores.shape[1], 1), batch_pred_scores.dtype)
-                    batch_pred_scores = np.concatenate((temp, batch_pred_scores), axis=2)
-                    # If BCE was used, then actionness is not needed
-                    if args.loss_func == "BCE":
-                        batch_pred_scores = batch_pred_scores
+                        batch_pred_scores = outputs['action'].softmax(dim=2).detach().cpu().numpy()
+                    # Add a background/EOS class for compatibility with the evaluation script
+                    # Since with actionness the model does not predict the background class
+                    # Mainly because the background index is removed in aux_evaluate, and we do not want to remove the first class instead.
+                    if use_actionness:
+                        # Get actionness scores
+                        if jointtrain_exists:
+                            batch_actionness = outputs['actionness'][...,:args.n_query].sigmoid().detach().cpu().numpy()
+                        else:
+                            batch_actionness = outputs['actionness'].sigmoid().detach().cpu().numpy()
+                        # Add a background/EOS class
+                        temp = np.zeros((batch_pred_scores.shape[0], batch_pred_scores.shape[1], 1), batch_pred_scores.dtype)
+                        batch_pred_scores = np.concatenate((temp, batch_pred_scores), axis=2)
+                        # If BCE was used, then actionness is not needed
+                        if args.loss_func == "BCE":
+                            batch_pred_scores = batch_pred_scores
+                        else:
+                            # Multiply actionness score with class probabilities
+                            for i in range(batch_pred_scores.shape[2]):
+                                batch_pred_scores[...,i] *= batch_actionness
+                    # Get offsets
+                    if jointtrain_exists:
+                        batch_pred_offsets = outputs['offset'][...,:args.n_query].detach().cpu().numpy()
                     else:
-                        # Multiply actionness score with class probabilities
-                        for i in range(batch_pred_scores.shape[2]):
-                            batch_pred_scores[...,i] *= batch_actionness
-                # Get offsets
-                if jointtrain_exists:
-                    batch_pred_offsets = outputs['offset'][...,:args.n_query].detach().cpu().numpy()
-                else:
-                    batch_pred_offsets = outputs['offset'].detach().cpu().numpy()
-                # Transforming from a sequence to frame segmentation
-                batch_seg_scores = np.zeros((batch_pred_scores.shape[0], pred_len, batch_pred_scores.shape[2]), batch_pred_scores.dtype)
-                if use_anchors:
-                    max_offset = ceil(pred_len / args.n_query)
-                    # Assigns the scores to the correct frame (According to the offset and index)
-                    for i in range(batch_pred_scores.shape[0]):         # Loop through batch
-                        for j in range(batch_pred_scores.shape[1]):     # Loop through anticipated actions in clip
-                            # Skip if offset is out of bound from the anchor
-                            if batch_pred_offsets[i, j] < 0 or batch_pred_offsets[i, j] >= max_offset:
-                                continue
-                            # Skip if the anchor is a background prediction.
-                            elif np.argmax(batch_pred_scores[i, j]) == EOS_index:
-                                if args.anticipate_background:
+                        batch_pred_offsets = outputs['offset'].detach().cpu().numpy()
+                    # Transforming from a sequence to frame segmentation
+                    batch_seg_scores = np.zeros((batch_pred_scores.shape[0], pred_len, batch_pred_scores.shape[2]), batch_pred_scores.dtype)
+                    if use_anchors:
+                        max_offset = ceil(pred_len / args.n_query)
+                        # Assigns the scores to the correct frame (According to the offset and index)
+                        for i in range(batch_pred_scores.shape[0]):         # Loop through batch
+                            for j in range(batch_pred_scores.shape[1]):     # Loop through anticipated actions in clip
+                                # Skip if offset is out of bound from the anchor
+                                if batch_pred_offsets[i, j] < 0 or batch_pred_offsets[i, j] >= max_offset:
                                     continue
-                            elif batch_seg_scores[i, int(j*max_offset + batch_pred_offsets[i, j])].sum() > 0: # There is already a prediction there
-                                batch_seg_scores[i, int(j*max_offset + batch_pred_offsets[i, j])] += batch_pred_scores[i, j]       # Will add prediction over each other if they share offset
-                                batch_seg_scores[i, int(j*max_offset + batch_pred_offsets[i, j])] /= 2                             # This is wrong, but it's such a low chance that it makes problems that I cannot be bothered to fix it
-                            else:
-                                batch_seg_scores[i, int(j*max_offset + batch_pred_offsets[i, j])] = batch_pred_scores[i, j]
-                else:
-                    # Assigns the scores to the correct frame (According to the offset)
-                    # Once it reaches the EOS token it stops (Does not assign the EOS score)
-                    for i in range(batch_pred_scores.shape[0]):         # Loop through batch
-                        for j in range(batch_pred_scores.shape[1]):     # Loop through anticipated actions in clip
-                            # Skip if offset is out of bound
-                            if batch_pred_offsets[i, j] < 0 or batch_pred_offsets[i, j] >= pred_len:
-                                continue
-                            # Ignore all predictions after an EOS prediction. Only if using EOS instead of backgrounds in anticipation
-                            elif np.argmax(batch_pred_scores[i, j]) == EOS_index:# and not args.anticipate_background:
-                                if args.anticipate_background:
-                                    continue
+                                # Skip if the anchor is a background prediction.
+                                elif np.argmax(batch_pred_scores[i, j]) == EOS_index:
+                                    if args.anticipate_background:
+                                        continue
+                                elif batch_seg_scores[i, int(j*max_offset + batch_pred_offsets[i, j])].sum() > 0: # There is already a prediction there
+                                    batch_seg_scores[i, int(j*max_offset + batch_pred_offsets[i, j])] += batch_pred_scores[i, j]       # Will add prediction over each other if they share offset
+                                    batch_seg_scores[i, int(j*max_offset + batch_pred_offsets[i, j])] /= 2                             # This is wrong, but it's such a low chance that it makes problems that I cannot be bothered to fix it
                                 else:
-                                    break
-                            elif batch_seg_scores[i, int(batch_pred_offsets[i, j])].sum() > 0: # There is already a prediction there
-                                batch_seg_scores[i, int(batch_pred_offsets[i, j])] += batch_pred_scores[i, j]       # Will add prediction over each other if they share offset
-                                batch_seg_scores[i, int(batch_pred_offsets[i, j])] /= 2                             # This is wrong, but it's such a low chance that it makes problems that I cannot be bothered to fix it
-                            else:
-                                batch_seg_scores[i, int(batch_pred_offsets[i, j])] = batch_pred_scores[i, j]
+                                    batch_seg_scores[i, int(j*max_offset + batch_pred_offsets[i, j])] = batch_pred_scores[i, j]
+                    else:
+                        # Assigns the scores to the correct frame (According to the offset)
+                        # Once it reaches the EOS token it stops (Does not assign the EOS score)
+                        for i in range(batch_pred_scores.shape[0]):         # Loop through batch
+                            for j in range(batch_pred_scores.shape[1]):     # Loop through anticipated actions in clip
+                                # Skip if offset is out of bound
+                                if batch_pred_offsets[i, j] < 0 or batch_pred_offsets[i, j] >= pred_len:
+                                    continue
+                                # Ignore all predictions after an EOS prediction. Only if using EOS instead of backgrounds in anticipation
+                                elif np.argmax(batch_pred_scores[i, j]) == EOS_index:# and not args.anticipate_background:
+                                    if args.anticipate_background:
+                                        continue
+                                    else:
+                                        break
+                                elif batch_seg_scores[i, int(batch_pred_offsets[i, j])].sum() > 0: # There is already a prediction there
+                                    batch_seg_scores[i, int(batch_pred_offsets[i, j])] += batch_pred_scores[i, j]       # Will add prediction over each other if they share offset
+                                    batch_seg_scores[i, int(batch_pred_offsets[i, j])] /= 2                             # This is wrong, but it's such a low chance that it makes problems that I cannot be bothered to fix it
+                                else:
+                                    batch_seg_scores[i, int(batch_pred_offsets[i, j])] = batch_pred_scores[i, j]
 
-                # Iterate through the batch
-                for i in range(clip['frame'].shape[0]):
-                    video = clip['video'][i]
-                    clip_num = clip['clip_num'][i]
-                    # Populate the value of ground truth labels and visibility from clip data
-                    actual_labels[video][clip_num, ...] = clip['label'][i]
-                    actual_visibility[video][clip_num, ...] = clip['visibility'][i]
-                    scores, support = pred_dict[video]
-                    pred_scores = batch_seg_scores[i]
+                    # Iterate through the batch
+                    for i in range(clip['frame'].shape[0]):
+                        video = clip['video'][i]
+                        clip_num = clip['clip_num'][i]
+                        # Populate the value of ground truth labels and visibility from clip data
+                        actual_labels[video][clip_num, ...] = clip['label'][i]
+                        actual_visibility[video][clip_num, ...] = clip['visibility'][i]
+                        scores, support = pred_dict[video]
+                        pred_scores = batch_seg_scores[i]
 
-                    # Assign scores to their corresponding frames in the temporary full video predictions list
-                    scores[clip_num, ...] += pred_scores
-                    support[clip_num, :] += (pred_scores.sum(axis=1) != 0) * 1
-                    # Remove some unneeded target labels
-                    # Only record labels that the model can anticipate
-                    # Remove labels that exceed n_query
-                    for label_index in range(pred_scores.shape[0]):
-                        # Forced ignoring background class
-                        if (actual_labels[video][clip_num][label_index] != pad_index) and (actual_labels[video][clip_num][label_index] != 0) and (actual_labels[video][clip_num][label_index] not in args.excluded_classes):
-                            target_labels[video][clip_num][label_index] = actual_labels[video][clip_num][label_index]
-                            target_visibility[video][clip_num][label_index] = actual_visibility[video][clip_num][label_index]
+                        # Assign scores to their corresponding frames in the temporary full video predictions list
+                        scores[clip_num, ...] += pred_scores
+                        support[clip_num, :] += (pred_scores.sum(axis=1) != 0) * 1
+                        # Remove some unneeded target labels
+                        # Only record labels that the model can anticipate
+                        # Remove labels that exceed n_query
+                        for label_index in range(pred_scores.shape[0]):
+                            # Forced ignoring background class
+                            if (actual_labels[video][clip_num][label_index] != pad_index) and (actual_labels[video][clip_num][label_index] != 0) and (actual_labels[video][clip_num][label_index] not in args.excluded_classes):
+                                target_labels[video][clip_num][label_index] = actual_labels[video][clip_num][label_index]
+                                target_visibility[video][clip_num][label_index] = actual_visibility[video][clip_num][label_index]
+        finally:
+            if switched_online:
+                core_model.set_online_dino(False)
 
         # Get error rate and f1 score
         err, f1, pred_scores = process_frame_predictions(pred_dict, target_labels, pad_index)

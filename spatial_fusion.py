@@ -1,4 +1,5 @@
 import contextlib
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -58,26 +59,12 @@ class FrozenMultiModalExtractor(nn.Module):
         )
 
         # --- DINOv2 ---
+        self.dino_name = dino_name
+        self.dinov2 = None
+        self.dino_patch_size = 14
+        self.dino_dim = 0
         if self.use_dino:
-            # self.dinov2 = torch.hub.load("facebookresearch/dinov2", dino_name)
-            local_repo = os.path.join(torch.hub.get_dir(), "facebookresearch_dinov2_main")
-            if os.path.isdir(local_repo):
-                print(f"Caricamento {args.dino_name} dalla cache locale ({local_repo})...")
-                self.dinov2 = torch.hub.load(local_repo, args.dino_name, source="local").to(device).eval()
-            else:
-                print(f"Cache locale non trovata, scarico {args.dino_name} da GitHub...")
-                self.dinov2 = torch.hub.load("facebookresearch/dinov2:main", args.dino_name).to(device).eval()
-            # self.dinov2.eval()
-            
-            for p in self.dinov2.parameters():
-                p.requires_grad = False
-            patch_size = getattr(self.dinov2, "patch_size", 14)
-            self.dino_patch_size = patch_size[0] if isinstance(patch_size, tuple) else patch_size
-            self.dino_dim = self.dinov2.embed_dim  # 768 per dinov2_vitb14_reg
-        else:
-            self.dinov2 = None
-            self.dino_patch_size = 14
-            self.dino_dim = 0
+            self.load_dino()
 
         # --- YOLO26m ---
         if self.use_yolo:
@@ -165,6 +152,35 @@ class FrozenMultiModalExtractor(nn.Module):
             )
         raise ValueError(f"yolo_pool non valido: {self.yolo_pool}")
 
+    def _build_dinov2(self, dino_name: str):
+        local_repo = os.path.join(torch.hub.get_dir(), "facebookresearch_dinov2_main")
+        if os.path.isdir(local_repo):
+            print(f"Caricamento {dino_name} dalla cache locale ({local_repo})...")
+            model = torch.hub.load(local_repo, dino_name, source="local")
+        else:
+            print(f"Cache locale non trovata, scarico {dino_name} da GitHub...")
+            model = torch.hub.load("facebookresearch/dinov2:main", dino_name)
+        model.eval()
+        for p in model.parameters():
+            p.requires_grad = False
+        return model
+
+    def load_dino(self, device=None):
+        if self.dinov2 is None:
+            self.dinov2 = self._build_dinov2(self.dino_name)
+        if device is not None:
+            self.dinov2 = self.dinov2.to(device)
+        self.dinov2.eval()
+        patch_size = getattr(self.dinov2, "patch_size", 14)
+        self.dino_patch_size = patch_size[0] if isinstance(patch_size, tuple) else patch_size
+        self.dino_dim = self.dinov2.embed_dim
+        self.use_dino = True
+
+    def unload_dino(self):
+        self.use_dino = False
+        self.dinov2 = None
+        
+        
     def forward(
         self,
         frames_flat: torch.Tensor,
