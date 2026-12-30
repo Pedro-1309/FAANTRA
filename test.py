@@ -8,7 +8,16 @@ from util.dataset import load_classes
 from torch import nn
 from eval import evaluate
 from eval_BAA import evaluate_BAA
-from model.futr import FUTR
+from model.spatial_futr import FUTR
+
+def load_state_dict_excluding_frozen(model, state_dict, token="mm_extractor."):
+    missing, unexpected = model.load_state_dict(state_dict, strict=False)
+    real_missing = [k for k in missing if not (k.startswith(token) or f".{token}" in k)]
+    if real_missing or unexpected:
+        print(
+            f"[WARNING] load_state_dict mismatch — "
+            f"missing non-frozen: {real_missing}, unexpected: {unexpected}"
+        )
 
 def main():
     args = argparse.ArgumentParser()
@@ -36,7 +45,8 @@ def main():
     else:
         device = torch.device('cuda')
         print('using gpu')
-    checkpoint = torch.load(args.checkpoint, map_location=device)
+    checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    # checkpoint = torch.load(args.checkpoint, map_location=device)
     print("Config path:", config_path)
     print("Checkpoint path:", args.checkpoint)
     print("Overlap:", args.overlap)
@@ -62,9 +72,9 @@ def main():
     model = nn.DataParallel(model).to(device)
     # Check if training checkpoint or model checkpoint
     if "model_state_dict" in checkpoint.keys():
-        model.load_state_dict(checkpoint["model_state_dict"])
+        load_state_dict_excluding_frozen(model, checkpoint["model_state_dict"])
     else:
-        model.load_state_dict(checkpoint)
+        load_state_dict_excluding_frozen(model, checkpoint)
     # Evaluate and print results
     if args.split == "challenge":
         if args.dataset == 'soccernetballanticipation':
@@ -73,7 +83,8 @@ def main():
             evaluate(args.split, model, n_class, actions_dict, pad_idx, args, args.overlap, True, args.actionness, args.use_anchors)
     else:
         if args.dataset == 'soccernetballanticipation':
-            results, predictions, targets = evaluate_BAA(args.split, model, n_class, actions_dict, pad_idx, args, True, args.actionness, args.use_anchors, args.checkpoint)
+            raw_out_base = os.path.splitext(args.checkpoint)[0] + f"-{args.split}-raw"
+            results, predictions, targets = evaluate_BAA(args.split, model, n_class, actions_dict, pad_idx, args, True, args.actionness, args.use_anchors, args.checkpoint, save_raw_path=raw_out_base)
         else:
             results, predictions, targets = evaluate(args.split, model, n_class, actions_dict, pad_idx, args, args.overlap, True, args.actionness, args.use_anchors)
         print(results)

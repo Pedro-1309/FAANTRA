@@ -101,5 +101,18 @@ def update_args(args, config):
     args.mask_attn = config.get("mask_attn", False) # Mask attention for the transformer
     args.mask_attn_window_src = config.get("mask_attn_window_src", 0) # Window size for encoder attention masking
     args.mask_attn_window_tgt = config.get("mask_attn_window_tgt", 0) # Window size for decoder attention masking
+    # Mid-level Spatial Fusion arguments
+    args.use_spatial_fusion = config.get("use_spatial_fusion", False)
+    args.use_dino = config.get("use_dino", True)
+    args.use_yolo = config.get("use_yolo", True)
+    args.yolo_weights = config.get("yolo_weights", "yolo26m.pt")
+    args.dino_name = config.get("dino_name", "dinov2_vitb14_reg")
+    args.fusion_chunk_size = config.get("fusion_chunk_size", 16)
+    args.fusion_pool_type = config.get("fusion_pool_type", "attention")
+    args.fusion_kernel = config.get("fusion_kernel", 3)
+    args.fusion_branch_ch = config.get("fusion_branch_ch", 128)
+    args.fusion_dropout = config.get("fusion_dropout", 0.1)
+    args.yolo_pool = config.get("yolo_pool", "max")
+    args.accum_steps = config.get("accum_steps", 1)
     
     return args

@@ -2,6 +2,7 @@ import os
 import numpy as np
 import torch
 import copy
+import json
 from tqdm import tqdm
 from math import ceil
 from torch.utils.data import DataLoader
@@ -13,7 +14,7 @@ from util.io import store_json_snba
 from SoccerNet.Evaluation.ActionSpotting import average_mAP
 
 #Constants
-INFERENCE_BATCH_SIZE = 4
+INFERENCE_BATCH_SIZE = 1
 
 class ErrorStat:
 
@@ -94,7 +95,11 @@ def process_frame_predictions(pred_dict, target_labels, pad_idx):
     
     return err, f1, pred_scores
 
-def evaluate_BAA(split, model, n_class, classes_dict, pad_index, args, test=False, use_actionness=False, use_anchors=False, save_pred = None):
+def evaluate_BAA(split, model, n_class, classes_dict, pad_index, args, test=False, use_actionness=False, use_anchors=False, save_pred=None, save_raw_path=None):
+    # 1. Svuota la VRAM riservata ma inutilizzata prima di creare dataloader e batch di eval
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    
     model.eval()
     split_path = os.path.join('data', args.dataset, f'{split}.json')
     if os.path.exists(split_path):
@@ -134,7 +139,8 @@ def evaluate_BAA(split, model, n_class, classes_dict, pad_index, args, test=Fals
                     batch_size=INFERENCE_BATCH_SIZE, shuffle=False
             )):
                 # Get predictions from model
-                outputs = model(clip['frame'][:,:obs_len], mode="test")
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=False):
+                    outputs = model(clip['frame'][:,:obs_len], mode="test")
                 # Remove join training classes if joint training is used
                 if jointtrain_exists:
                     batch_pred_scores = outputs['action'][...,:model_head1_sizes[1]].softmax(dim=2).detach().cpu().numpy()
@@ -227,6 +233,38 @@ def evaluate_BAA(split, model, n_class, classes_dict, pad_index, args, test=Fals
 
         # Get error rate and f1 score
         err, f1, pred_scores = process_frame_predictions(pred_dict, target_labels, pad_index)
+        
+        # Save raw predictions for evaluation
+        if save_raw_path is not None:
+            out_dir = os.path.dirname(save_raw_path)
+            if out_dir:
+                os.makedirs(out_dir, exist_ok=True)
+
+            videos = sorted(pred_scores.keys())
+            arrays = {"videos": np.array(videos)}
+            for idx, v in enumerate(videos):
+                arrays[f"pred_{idx}"] = pred_scores[v].astype(np.float32)
+                arrays[f"target_{idx}"] = target_labels[v].astype(np.int32)
+                arrays[f"actual_{idx}"] = actual_labels[v].astype(np.int32)
+                arrays[f"vis_{idx}"] = target_visibility[v].astype(np.int32)
+
+            np.savez_compressed(f"{save_raw_path}.npz", **arrays)
+
+            meta = {
+                "split": split,
+                "n_class": int(n_class),
+                "classes_dict": classes_dict,
+                "pad_index": int(pad_index),
+                "obs_len": int(obs_len),
+                "pred_len": int(pred_len),
+                "fps_sn": float(FPS_SN),
+                "stride_snba": float(STRIDE_SNBA),
+                "effective_fps": float(FPS_SN / STRIDE_SNBA),
+                "excluded_classes": list(args.excluded_classes),
+            }
+            with open(f"{save_raw_path}_meta.json", "w") as f:
+                json.dump(meta, f, indent=2)
+            
         # Evaluate mAP
         if not test:
             if split_data._dataset == 'soccernetballanticipation':

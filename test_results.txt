@@ -1,0 +1,59 @@
+using gpu
+Config path: config/SoccerNetBall/Base-Config-BAA.json
+Checkpoint path: save/training6model/transformer/best_checkpoint.ckpt
+Overlap: 0.5
+=> Processing stage with 6 blocks residual
+=> Using GSM/GSF, fold dim: 28 / 104
+=> Using GSM/GSF, fold dim: 52 / 208
+=> Using GSM/GSF, fold dim: 52 / 208
+=> Using GSM/GSF, fold dim: 52 / 208
+=> Using GSM/GSF, fold dim: 52 / 208
+=> Using GSM/GSF, fold dim: 52 / 208
+=> Processing stage with 6 blocks residual
+=> Using GSM/GSF, fold dim: 52 / 208
+=> Using GSM/GSF, fold dim: 112 / 440
+=> Using GSM/GSF, fold dim: 112 / 440
+=> Using GSM/GSF, fold dim: 112 / 440
+=> Using GSM/GSF, fold dim: 112 / 440
+=> Using GSM/GSF, fold dim: 112 / 440
+=== Results on test (w/o NMS) ===
+Error (frame-level): 20.99
+
+Exact frame                   F1     TP    FP    FN
+------------------------  ------  -----  ----  ----
+any                       100.00  76032     0     0
+BACKGROUND                  0.00      0     0     0
+BALL PLAYER BLOCK           0.00      0   654    67
+CROSS                       0.00      0   382    60
+DRIVE                       3.73    130  5396  1307
+HEADER                      2.11      6   382   175
+HIGH PASS                   0.51      2   595   178
+OUT                         2.14      2    41   142
+PASS                        3.93    126  4581  1579
+PLAYER SUCCESSFUL TACKLE    0.00      0     0    28
+SHOT                        0.00      0   471    44
+THROW IN                    0.62      1   224    94
+
+Storing test predictions somewhere under save/training6model/transformer/preds
+{'at1': {'a_mAP': np.float64(0.07971382402896754), 'a_mAP_per_class': array([0.21714904, 0.24589445, 0.14821439, 0.01851221, 0.02605733,
+       0.01577727, 0.0222781 , 0.06951761, 0.01114482, 0.02259302]), 'a_mAP_visible': np.float64(0.2196913434670939), 'a_mAP_per_class_visible': array([0.30859797, 0.30846378, 0.28701651, 0.14754016, 0.11232143,
+       0.17433951, 0.17482572, 0.20099122, 0.17147535, 0.31134178]), 'a_mAP_unshown': np.float64(0.0), 'a_mAP_per_class_unshown': array([0., 0., 0., 0., 0., 0., 0., 0., 0., 0.]), 'a_mAP_stable': np.float64(0.07971382402896754)}, 
+'at2': {'a_mAP': np.float64(0.1416914585247136), 'a_mAP_per_class': array([0.39732399, 0.43818608, 0.25846504, 0.04313806, 0.05851813,
+       0.03621265, 0.03717034, 0.09492984, 0.02668495, 0.02628552]), 'a_mAP_visible': np.float64(0.3614325393255983), 'a_mAP_per_class_visible': array([0.51952962, 0.55855821, 0.48671709, 0.3219945 , 0.224288  ,
+       0.27796341, 0.27268276, 0.30419759, 0.25063795, 0.39775626]), 'a_mAP_unshown': np.float64(0.0), 'a_mAP_per_class_unshown': array([0., 0., 0., 0., 0., 0., 0., 0., 0., 0.]), 'a_mAP_stable': np.float64(0.1416914585247136)}, 
+'at3': {'a_mAP': np.float64(0.19350270657996976), 'a_mAP_per_class': array([0.54770822, 0.54255565, 0.32119905, 0.09941365, 0.099815  ,
+       0.04624216, 0.04486006, 0.15031045, 0.03495857, 0.04796426]), 'a_mAP_visible': np.float64(0.5009763819401194), 'a_mAP_per_class_visible': array([0.69154644, 0.68754447, 0.63442743, 0.54783118, 0.4208064 ,
+       0.38089935, 0.3214776 , 0.44789869, 0.35893724, 0.51839503]), 'a_mAP_unshown': np.float64(0.0), 'a_mAP_per_class_unshown': array([0., 0., 0., 0., 0., 0., 0., 0., 0., 0.]), 'a_mAP_stable': np.float64(0.19350270657996976)}, 
+'at4': {'a_mAP': np.float64(0.22393379838680957), 'a_mAP_per_class': array([0.59749945, 0.59679708, 0.33297852, 0.11377133, 0.1518704 ,
+       0.11411198, 0.05588516, 0.1909002 , 0.03673795, 0.04878592]), 'a_mAP_visible': np.float64(0.5811585097507572), 'a_mAP_per_class_visible': array([0.74847973, 0.75409679, 0.67096651, 0.62224994, 0.58834242,
+       0.54034856, 0.42633694, 0.54681715, 0.37609666, 0.53785038]), 'a_mAP_unshown': np.float64(0.0), 'a_mAP_per_class_unshown': array([0., 0., 0., 0., 0., 0., 0., 0., 0., 0.]), 'a_mAP_stable': np.float64(0.22393379838680957)}, 
+'at5': {'a_mAP': np.float64(0.24916781650118103), 'a_mAP_per_class': array([0.62011185, 0.61419498, 0.341755  , 0.12935031, 0.27778561,
+       0.1356345 , 0.07463094, 0.20431372, 0.04380466, 0.05009659]), 'a_mAP_visible': np.float64(0.6527832159487622), 'a_mAP_per_class_visible': array([0.77230448, 0.7757525 , 0.70923891, 0.72783148, 0.77512826,
+       0.64957502, 0.48718013, 0.58124565, 0.46579107, 0.58378466]), 'a_mAP_unshown': np.float64(0.0), 'a_mAP_per_class_unshown': array([0., 0., 0., 0., 0., 0., 0., 0., 0., 0.]), 'a_mAP_stable': np.float64(0.24916781650118103)}, 
+'atInfty': {'a_mAP': np.float64(0.26839933395445387), 'a_mAP_per_class': array([0.6503928 , 0.65487911, 0.34272818, 0.13794235, 0.32022269,
+       0.15168189, 0.07526832, 0.22832755, 0.0608645 , 0.06168597]), 'a_mAP_visible': np.float64(0.7096002633634034), 'a_mAP_per_class_visible': array([0.81976044, 0.83728527, 0.71328563, 0.78129344, 0.91391083,
+       0.73162064, 0.49039594, 0.61673096, 0.53857892, 0.65314056]), 'a_mAP_unshown': np.float64(0.0), 'a_mAP_per_class_unshown': array([0., 0., 0., 0., 0., 0., 0., 0., 0., 0.]), 'a_mAP_stable': np.float64(0.26839933395445387)}, 
+'tight': {'a_mAP': np.float64(0.1808921959391418), 'a_mAP_per_class': [np.float64(0.49029052699473924), np.float64(0.5018958818396086), np.float64(0.2894068282480694), np.float64(0.0825635719669406), np.float64(0.11553125066927672), np.float64(0.06806816755765598), np.float64(0.046592520073298005), np.float64(0.14326403872381108), np.float64(0.03146405025693439), np.float64(0.039845123061083995)], 
+       'a_mAP_visible': np.float64(0.46995117768110073), 'a_mAP_per_class_visible': [np.float64(0.6250017551340836), np.float64(0.6355769059638579), np.float64(0.5725596855836009), np.float64(0.48244035817719894), np.float64(0.4192904188146953), np.float64(0.4027921464420663), np.float64(0.3378750566379798), np.float64(0.4225079648178247), np.float64(0.32607626496808356), np.float64(0.4753912202716164)], 
+       'a_mAP_unshown': np.float64(0.0), 'a_mAP_per_class_unshown': [np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0)], 'a_mAP_stable': np.float64(0.1808921959391418)}, 
+'tightV2': {'a_mAP': np.float64(0.21161219774644588), 'a_mAP_per_class': [np.float64(0.5269413860484353), np.float64(0.5322908801779324), np.float64(0.2936131444739991), np.float64(0.10378879447457096), np.float64(0.22546280754933384), np.float64(0.10968203934636603), np.float64(0.06170207367715071), np.float64(0.17661815001661818), np.float64(0.039904659475477444), np.float64(0.04611804222457455)], 'a_mAP_visible': np.float64(0.5587145096820054), 'a_mAP_per_class_visible': [np.float64(0.6682418426649193), np.float64(0.6743135165879797), np.float64(0.6046949899500716), np.float64(0.5961241395912705), np.float64(0.6441221949715389), np.float64(0.5512775472709979), np.float64(0.4098954791963447), np.float64(0.49505336740392986), np.float64(0.4104091036656535), np.float64(0.5330129155173484)], 'a_mAP_unshown': np.float64(0.0), 'a_mAP_per_class_unshown': [np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0), np.float64(0.0)], 'a_mAP_stable': np.float64(0.21161219774644588)}}

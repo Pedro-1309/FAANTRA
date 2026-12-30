@@ -4,10 +4,11 @@ from torch.utils.data import DataLoader
 import os
 import wandb
 import sys
+import math
 from opts import get_args, update_args
 from torch.optim.lr_scheduler import (
     ChainedScheduler, LinearLR, CosineAnnealingLR)
-from model.futr import FUTR
+from model.spatial_futr import FUTR
 from train import train
 from train_dual import train_dual
 from eval import evaluate
@@ -28,6 +29,12 @@ def get_lr_scheduler(args, optimizer, num_steps_per_epoch):
                  total_iters=args.warm_up_epochs * num_steps_per_epoch),
         CosineAnnealingLR(optimizer,
             num_steps_per_epoch * cosine_epochs)])
+    
+def load_state_dict_excluding_frozen(model, state_dict, token="mm_extractor."):
+    missing, unexpected = model.load_state_dict(state_dict, strict=False)
+    real_missing = [k for k in missing if not (k.startswith(token) or f".{token}" in k)]
+    if real_missing or unexpected:
+        print(f"[WARNING] load_state_dict mismatch — missing non-frozen: {real_missing}, unexpected: {unexpected}")
 
 
 def main():
@@ -49,7 +56,8 @@ def main():
     # Load checkpoint
     checkpoint = {}
     if not args.checkpoint_path is None:
-        checkpoint = torch.load(args.checkpoint_path, map_location=device)
+        checkpoint = torch.load(args.checkpoint_path, map_location=device, weights_only=False)
+        # checkpoint = torch.load(args.checkpoint_path, map_location=device)
 
     # initialize wandb
     wandb.login()
@@ -111,7 +119,9 @@ def main():
 
     model = nn.DataParallel(model).to(device)
 
-    optimizer = torch.optim.AdamW(model.parameters(), args.lr, weight_decay=args.weight_decay)
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable_params, args.lr, weight_decay=args.weight_decay)
+    #optimizer = torch.optim.AdamW(model.parameters(), args.lr, weight_decay=args.weight_decay)
     criterion = nn.MSELoss(reduction = 'none')  # Criterion is used for offset loss
 
     # Training
@@ -137,23 +147,29 @@ def main():
         prefetch_factor=2, collate_fn=valset.my_collate)
     
     # Create scheduler
-    num_steps_per_epoch = len(train_loader)
+    accum_steps = getattr(args, "accum_steps", 1)
+    num_steps_per_epoch = math.ceil(len(train_loader) / accum_steps)
+    # num_steps_per_epoch = len(train_loader)
     scheduler = get_lr_scheduler(args, optimizer, num_steps_per_epoch)
     
     # Load parameters from checkpoint
     start_epoch = 0
     best_mAP = 0
     best_model_path = ""
+    scaler_state_dict = None
     if not args.checkpoint_path is None:
         if not "model_state_dict" in checkpoint.keys():
-            model.load_state_dict(checkpoint)
+            # model.load_state_dict(checkpoint)
+            load_state_dict_excluding_frozen(model, checkpoint)
         else:
-            model.load_state_dict(checkpoint["model_state_dict"])
+            # model.load_state_dict(checkpoint["model_state_dict"])
+            load_state_dict_excluding_frozen(model, checkpoint["model_state_dict"])
             optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
             scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
             start_epoch = checkpoint["epoch"]
             best_mAP = checkpoint["best_mAP"]
             best_model_path = checkpoint["best_model_path"]
+            scaler_state_dict = checkpoint.get("scaler_state_dict", None)
 
     # Start training
     if start_epoch < args.epochs:
@@ -170,12 +186,14 @@ def main():
                                         n_class, actions_dict, args.n_query, start_epoch=start_epoch,
                                         offset_loss_weight=args.offset_loss_weight, use_actionness=args.actionness,
                                         use_anchors=args.use_anchors, loss_func=args.loss_func ,best_mAP=best_mAP,
-                                        best_model_path=best_model_path)
+                                        best_model_path=best_model_path, scaler_state_dict=scaler_state_dict)
     
     # Load best checkpoint and evaluate it on test dataset
     if not best_model_path == "":
-        best_checkpoint = torch.load(best_model_path, map_location=device)
-        model.load_state_dict(best_checkpoint)
+        best_checkpoint = torch.load(best_model_path, map_location=device, weights_only=False)
+        # best_checkpoint = torch.load(best_model_path, map_location=device)
+        # model.load_state_dict(best_checkpoint)
+        load_state_dict_excluding_frozen(model, best_checkpoint)
     if args.dataset == 'soccernetballanticipation':
         eval_results, _, _ = evaluate_BAA("test", model, n_class, actions_dict, pad_idx, args, True, use_actionness=args.actionness, use_anchors=args.use_anchors)
     else:

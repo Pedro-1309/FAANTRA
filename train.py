@@ -7,27 +7,41 @@ from tqdm import tqdm
 from utils import cal_performance, normalize_offset, cal_actionness_performance, CALF_matching, CALF_matching2
 from eval import evaluate
 from eval_BAA import evaluate_BAA
+from spatial_fusion import strip_frozen_keys
 
 # Segmentation loss is forced to can only use CE as loss function
 def train(args, model, train_loader, val_loader, optimizer, scheduler, criterion,
           model_save_path, pad_idx, device, num_pred_frames, n_class, class_dict, n_query,
           start_epoch=0, offset_loss_weight=1.0, use_actionness=False, use_anchors=False,
-          loss_func="CE", best_mAP = 0, best_model_path=""):
-    torch.autograd.set_detect_anomaly(True)     # Detects if NaNs are present in backpropagation. Disable for faster training.
+          loss_func="CE", best_mAP = 0, best_model_path="", scaler_state_dict=None):
+    torch.autograd.set_detect_anomaly(False)    # Disabled to save VRAM and speed up training
     inv_class_dict = {v: k for k, v in class_dict.items()}
     num_pred_frames = int(num_pred_frames // n_query) if use_anchors else num_pred_frames
     BCE_with_actionness = loss_func == "BCE" and use_actionness
     if BCE_with_actionness: use_actionness = False               # Force actionness off, because BCE is made to replace it
     model.to(device)
-    model.train()
+    # model.train()
     best_mAP = best_mAP
     best_model_path = best_model_path
+
+    # use_amp = torch.cuda.is_available() and ("cuda" in str(device))
+    use_amp = False
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+
+    if scaler_state_dict is not None:
+        scaler.load_state_dict(scaler_state_dict)
+    accum_steps = getattr(args, "accum_steps", 1)
+    
     print("Training Start")
     for epoch in range(start_epoch, args.epochs):
 
         ########################################
         # Training
         ########################################
+        
+        model.train()
+        optimizer.zero_grad(set_to_none=True)
+        num_batches = len(train_loader)
 
         epoch_loss = 0
         epoch_loss_class = 0
@@ -47,7 +61,6 @@ def train(args, model, train_loader, val_loader, optimizer, scheduler, criterion
         for i, data in enumerate(train_loop):
             step_log_dict = {"train/step": epoch*len(train_loader) + i+1}
             postfix_kwargs = {"loss": 0}
-            optimizer.zero_grad()
             features, past_label, trans_off_future, trans_future_target, target_actionness = data
             features = features.to(device) #[B, S, C]
             past_label = past_label.to(device) #[B, S]
@@ -60,7 +73,9 @@ def train(args, model, train_loader, val_loader, optimizer, scheduler, criterion
             target = trans_future_target
             inputs = (features, past_label)
 
-            outputs = model(inputs)
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                outputs = model(inputs)
+            outputs = {k: v.float() if torch.is_tensor(v) else v for k, v in outputs.items()}
             losses = 0
 
             ########################################
@@ -197,10 +212,21 @@ def train(args, model, train_loader, val_loader, optimizer, scheduler, criterion
                         for stat_key in actionness_stats.keys():
                             epoch_actionness_stats[stat_key] += actionness_stats[stat_key]
 
-            # Back propagate loss
+            # Back propagate loss with AMP + Gradient Accumulation
             epoch_loss += losses.item()
-            losses.backward()
-            optimizer.step()
+            rem = num_batches % accum_steps
+            window_start = (i // accum_steps) * accum_steps
+            denom = rem if (rem != 0 and window_start + accum_steps > num_batches) else accum_steps
+            scaler.scale(losses / denom).backward()
+
+            skip_lr_sched = True
+            if ((i + 1) % accum_steps == 0) or ((i + 1) == num_batches):
+                scale_before = scaler.get_scale()
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+                skip_lr_sched = (scale_before > scaler.get_scale())
+
             # Record and display full training statistics for the iteration
             step_log_dict["train/full_loss"] = losses.item()
             postfix_kwargs["loss"] = losses.item()
@@ -214,7 +240,8 @@ def train(args, model, train_loader, val_loader, optimizer, scheduler, criterion
                 inv_class_dict[0] = "EOS"
                 step_log_dict = log_class_metrics(step_log_dict, class_stats, "train/anticipate", inv_class_dict)
             wandb.log(step_log_dict)
-            scheduler.step()
+            if not skip_lr_sched:
+                scheduler.step()
 
 
         ########################################
@@ -236,6 +263,7 @@ def train(args, model, train_loader, val_loader, optimizer, scheduler, criterion
         val_total_seg = 0
         val_total_seg_correct = 0
         val_loop = tqdm(val_loader)
+        model.eval()
         with torch.no_grad():
             for j, data in enumerate(val_loop):
                 #print(j)
@@ -253,7 +281,9 @@ def train(args, model, train_loader, val_loader, optimizer, scheduler, criterion
                 target = trans_future_target
                 inputs = features
 
-                outputs = model(inputs, mode="validation")
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                    outputs = model(inputs, mode="validation")
+                outputs = {k: v.float() if torch.is_tensor(v) else v for k, v in outputs.items()}
                 losses = 0
                 
                 ########################################
@@ -467,6 +497,18 @@ def train(args, model, train_loader, val_loader, optimizer, scheduler, criterion
         save_path = os.path.join(model_save_path)
         if not os.path.exists(save_path):
             os.makedirs(save_path)
+            
+        features = past_label = inputs = outputs = losses = None
+        if args.seg:
+            output_seg = target_past_label = loss_seg = None
+        if args.anticipate:
+            output = output_off = transformed_output_off = transformed_target_off = None
+            loss = loss_off = None
+            if use_actionness:
+                output_actionness = actionness_loss = None
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()    
+            
         # Evaluate model only after start_map_epoch
         if epoch >= args.start_map_epoch:
             if args.anticipate:
@@ -479,12 +521,12 @@ def train(args, model, train_loader, val_loader, optimizer, scheduler, criterion
                     print(maps[key])
                     epoch_log_dict[f"epoch/map_{key}"] = maps[key]
             # Save a checkpoint for safety
-            torch.save(model.state_dict(), os.path.join(save_path, f'checkpoint{epoch+1}.ckpt'))
+            torch.save(strip_frozen_keys(model.state_dict()), os.path.join(save_path, f'checkpoint{epoch+1}.ckpt'))
             # Save the best checkpoint with highest stable tightV2 mAP (Average of 1s, 5s and infinity mAP)
             if maps["tightV2"]["a_mAP_stable"] >= best_mAP:
                 print(f"\nSaving new best model at epoch {epoch+1} with mAP {maps['tightV2']['a_mAP_stable']} (+{maps['tightV2']['a_mAP_stable']-best_mAP})\n")
                 best_model_path = os.path.join(save_path, 'best_checkpoint.ckpt')
-                torch.save(model.state_dict(), best_model_path)
+                torch.save(strip_frozen_keys(model.state_dict()), best_model_path)
                 wandb.save(best_model_path) # Save best checkpoint on wandb. No other checkpoints are uploaded
                 best_mAP = maps["tightV2"]["a_mAP_stable"]
         # Save a checkpoint with all necessary information to resume training
@@ -492,9 +534,10 @@ def train(args, model, train_loader, val_loader, optimizer, scheduler, criterion
         os.makedirs(checkpoint_dir, exist_ok=True)
         torch.save({
             "epoch": epoch+1,
-            "model_state_dict": model.state_dict(),
+            "model_state_dict": strip_frozen_keys(model.state_dict()),
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict(),
+            "scaler_state_dict": scaler.state_dict(),
             "arguments": args,
             "wandb_run_id": wandb.run.id,
             "best_mAP": best_mAP,
