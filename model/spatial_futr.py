@@ -56,37 +56,44 @@ class FUTR(nn.Module):
         elif self.feature_arch.endswith('_gsf'):
             make_temporal_shift(self.features, max_obs_len, mode='gsf')
 
-        # Mid-level Spatial Fusion (RegNetY+GSF + DINOv2 + YOLO26m)
+        # Mid-level Spatial Fusion (RegNetY+GSF + DINOv2 offline/online + YOLO26m)
         self.use_spatial_fusion = getattr(args, 'use_spatial_fusion', True)
         self.use_dino = getattr(args, 'use_dino', True)
         self.use_yolo = getattr(args, 'use_yolo', True)
+        self.use_offline_dino = self.use_dino and getattr(args, 'use_offline_dino', False)
+        online_use_dino = self.use_dino and not self.use_offline_dino
+
         if self.use_spatial_fusion:
-            if self.use_dino or self.use_yolo:
+            if online_use_dino or self.use_yolo:
                 self.mm_extractor = FrozenMultiModalExtractor(
                     yolo_weights=getattr(args, 'yolo_weights', 'yolo26m.pt'),
                     dino_name=getattr(args, 'dino_name', 'dinov2_vitb14_reg'),
                     target_hw=(14, 25),
                     yolo_pool=getattr(args, 'yolo_pool', 'max'),
-                    # mm_extractor riceve src in [0, 1] PRIMA di self.standarize(src)
                     input_is_imagenet_norm=False,
                     chunk_size=getattr(args, 'fusion_chunk_size', 16),
                     use_amp=torch.cuda.is_available() and ("cuda" in str(device)),
-                    use_dino=self.use_dino,
+                    use_dino=online_use_dino,   # False in modalità offline -> DINOv2 non entra in VRAM
                     use_yolo=self.use_yolo,
                 )
-                dino_in_ch = self.mm_extractor.dino_dim
-                yolo_in_ch = self.mm_extractor.yolo_dim
+                yolo_in_ch = self.mm_extractor.yolo_dim if self.use_yolo else 0
             else:
                 self.mm_extractor = None
-                dino_in_ch = 0
                 yolo_in_ch = 0
 
+            if self.use_offline_dino:
+                dino_in_ch = getattr(args, 'dino_dim', 768)
+            elif online_use_dino:
+                dino_in_ch = self.mm_extractor.dino_dim
+            else:
+                dino_in_ch = 0
+
             self.spatial_fusion = MidLevelSpatialFusion(
-                rgb_in_ch=self.input_dim,     # 440 per rny004, 368 per rny002
-                dino_in_ch=dino_in_ch,        # 768 per dinov2_vitb14_reg (0 se off)
-                yolo_in_ch=yolo_in_ch,        # rilevato automaticamente (1280 per yolo26m, 0 se off)
+                rgb_in_ch=self.input_dim,     # 440 per rny004
+                dino_in_ch=dino_in_ch,        # 768 anche con DINOv2 offline
+                yolo_in_ch=yolo_in_ch,        # 1280 per yolo26m (0 se off)
                 branch_proj_ch=getattr(args, 'fusion_branch_ch', 128),
-                out_dim=self.input_dim,       # preserva ed_sgp_mixer e input_embed
+                out_dim=self.input_dim,
                 fuse_kernel=getattr(args, 'fusion_kernel', 3),
                 pool_type=getattr(args, 'fusion_pool_type', 'attention'),
                 dropout=getattr(args, 'fusion_dropout', 0.1),
@@ -151,18 +158,22 @@ class FUTR(nn.Module):
             T.RandomApply([T.ColorJitter(saturation = (0.7, 1.2))], p = 0.25),
             T.RandomApply([T.ColorJitter(brightness = (0.7, 1.2))], p = 0.25),
             T.RandomApply([T.ColorJitter(contrast = (0.7, 1.2))], p = 0.25),
-            T.RandomApply([T.GaussianBlur(5)], p = 0.25),
-            T.RandomHorizontalFlip(),
+            T.RandomApply([T.GaussianBlur(5)], p = 0.25) #,
+            # T.RandomHorizontalFlip(),
         ])
         #Standarization
         self.standarization = T.Compose([
             T.Normalize(mean = (0.485, 0.456, 0.406), std = (0.229, 0.224, 0.225)) #Imagenet mean and std
         ])
         
-    def augment(self, x):
-            for i in range(x.shape[0]):
-                x[i] = self.augmentation(x[i])
-            return x
+    def augment(self, x, dino_map=None):
+        for i in range(x.shape[0]):
+            x[i] = self.augmentation(x[i])
+            if torch.rand(1).item() < 0.5:  # rand su CPU: nessun sync CUDA
+                x[i] = torch.flip(x[i], dims=[-1])
+                if dino_map is not None:
+                    dino_map[i] = torch.flip(dino_map[i], dims=[-1])
+        return x, dino_map
 
     def standarize(self, x):
         for i in range(x.shape[0]):
@@ -171,13 +182,20 @@ class FUTR(nn.Module):
 
     # TODO: Implement proper frame pre-processing
     def forward(self, inputs, mode='train'):
-        if mode == 'train' :
-            src, src_label = inputs
+        dino_map = None
+        if mode == 'train':
+            if len(inputs) == 3:
+                src, src_label, dino_map = inputs
+            else:
+                src, src_label = inputs
             tgt_key_padding_mask = None
             src_key_padding_mask = get_pad_mask(src_label, self.src_pad_idx).to(self.device)
             memory_key_padding_mask = src_key_padding_mask.clone().to(self.device)
-        else :
-            src = inputs
+        else:
+            if isinstance(inputs, (tuple, list)):
+                src, dino_map = inputs
+            else:
+                src = inputs
             src_key_padding_mask = None
             memory_key_padding_mask = None
             tgt_key_padding_mask = None
@@ -186,30 +204,53 @@ class FUTR(nn.Module):
         tgt_mask = self.tgt_attn_mask
 
         B, S, C, H, W = src.size()
-        src = src / 255.0         # Normalize to [0, 1]
+        src = src / 255.0
+        if dino_map is not None:
+            dino_map = dino_map.to(device=src.device, non_blocking=True)
+            if mode == "train":
+                dino_map = dino_map.clone()
         if mode == "train":
-            src = self.augment(src) # augmentation per-clip
+            src, dino_map = self.augment(src, dino_map=dino_map)
 
         if self.use_spatial_fusion:
-            dino_map, yolo_map = None, None
+            online_dino, yolo_map = None, None
             if self.mm_extractor is not None:
-                # Chiamato PRIMA di self.standarize(src), che modifica src in-place
                 mm_dtype = torch.float16 if (self.mm_extractor.use_amp and src.is_cuda) else src.dtype
-                dino_map, yolo_map = self.mm_extractor(src.reshape(-1, C, H, W), out_dtype=mm_dtype)
+                online_dino, yolo_map = self.mm_extractor(src.reshape(-1, C, H, W), out_dtype=mm_dtype)
 
-            src = self.standarize(src) # standarization imagenet stats (solo per RegNetY+GSF)
-            # forward_features salta global_pool/fc ma esegue stem + s1..s4 (inclusi GSM/GSF)
+            if self.use_offline_dino:
+                if dino_map is None:
+                    raise ValueError(
+                        "use_offline_dino=True ma dino_map non è stato passato a FUTR.forward "
+                        f"(mode={mode!r}). Controlla DataLoader, train e eval_BAA."
+                    )
+                dino_flat = dino_map.reshape(B * S, *dino_map.shape[2:])
+            elif self.use_dino:
+                dino_flat = online_dino
+            else:
+                dino_flat = None
+
+            src = self.standarize(src)
             rgb_map = self.features.forward_features(src.reshape(-1, C, H, W))
 
-            # Allinea i dtype se val/test girano senza autocast
-            if dino_map is not None and dino_map.dtype != rgb_map.dtype:
-                dino_map = dino_map.to(rgb_map.dtype)
+            # Upsample (10, 18) -> (14, 25) su GPU e allineamento dtype/device
+            if dino_flat is not None:
+                if dino_flat.shape[-2:] != rgb_map.shape[-2:]:
+                    dino_flat = F.interpolate(
+                        dino_flat.float(),
+                        size=rgb_map.shape[-2:],
+                        mode="bilinear",
+                        align_corners=False,
+                    )
+                if dino_flat.dtype != rgb_map.dtype or dino_flat.device != rgb_map.device:
+                    dino_flat = dino_flat.to(device=rgb_map.device, dtype=rgb_map.dtype)
+
             if yolo_map is not None and yolo_map.dtype != rgb_map.dtype:
                 yolo_map = yolo_map.to(rgb_map.dtype)
 
-            src = self.spatial_fusion(rgb_map, dino_map, yolo_map, batch_size=B, seq_len=S) # [B, S, input_dim]
+            src = self.spatial_fusion(rgb_map, dino_flat, yolo_map, batch_size=B, seq_len=S)
         else:
-            src = self.standarize(src) # standarization imagenet stats
+            src = self.standarize(src)
             src = self.features(src.reshape(-1, C, H, W)).reshape(B, S, self.input_dim)
 
         if self.temp_arch == 'ed_sgp_mixer':

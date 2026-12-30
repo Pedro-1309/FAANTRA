@@ -114,5 +114,10 @@ def update_args(args, config):
     args.fusion_dropout = config.get("fusion_dropout", 0.1)
     args.yolo_pool = config.get("yolo_pool", "max")
     args.accum_steps = config.get("accum_steps", 1)
+    args.use_offline_dino = config.get("use_offline_dino", False)
+    args.dino_feat_dir = config.get("dino_feat_dir", None)
+    args.dino_dim = config.get("dino_dim", 768)
+    args.dino_stride = config.get("dino_stride", 4)
+    args.dino_offset = config.get("dino_offset", 0)
     
     return args
